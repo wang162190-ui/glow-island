@@ -9,6 +9,17 @@
 
 Antigravity 的真实任务状态、摘要和精确跳转仍待额度恢复后验收。
 
+## 下载与安装
+
+[下载 Glow Island](https://github.com/wang162190-ui/glow-island/releases/latest)  
+适用于 **Apple 芯片 Mac，macOS 15 或更新版本**。
+
+1. 下载并解压 `Glow-Island-macOS-arm64.zip`。
+2. 将 `Glow Island.app` 拖入「应用程序」，然后打开。
+3. 在微光岛的「设置 → 安装」中启用所需的客户端 Hook。使用对话跳转时，请按需要处理 macOS 的权限提示。
+
+此版本采用临时签名，尚未通过 Apple 公证。首次打开时可能需要在「系统设置 → 隐私与安全性」中确认打开。参见 [Apple 的说明](https://support.apple.com/zh-cn/102445)。
+
 ## 构建
 
 需要 macOS 14 或更新版本，以及 Swift 6.2 工具链。
@@ -25,3 +36,5 @@ zsh scripts/launch-dev-app.sh
 新构建通过仓库的 Releases 页面提供手动更新入口。回复节选不会上传到该仓库。客户端 Hook 与桌面跳转所需的权限由系统和客户端分别管理。
 
 微光岛是经修改的衍生版本，采用 GPL-3.0。版权和来源见 [NOTICE](NOTICE)，许可证见 [LICENSE](LICENSE)。
+
+预编译安装包包含的第三方组件与许可证见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。

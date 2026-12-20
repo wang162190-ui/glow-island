@@ -63,7 +63,7 @@ cp "$hooks_binary" "$bundle_dir/Contents/Helpers/OpenIslandHooks"
 cp "$hooks_binary" "$bundle_dir/Contents/Helpers/OpenIslandAntigravityHooks"
 cp "$setup_binary" "$bundle_dir/Contents/Helpers/OpenIslandSetup"
 cp "$brand_icon" "$bundle_dir/Contents/Resources/GlowIsland.icns"
-cp "$repo_root/LICENSE" "$repo_root/NOTICE" "$bundle_dir/Contents/Resources/"
+cp "$repo_root/LICENSE" "$repo_root/NOTICE" "$repo_root/THIRD_PARTY_NOTICES" "$bundle_dir/Contents/Resources/"
 
 # Copy SPM resource bundle into Contents/Resources/ so the .app root stays
 # clean for code signing (no unsealed contents). Our custom

@@ -59,7 +59,7 @@ command cp "$hooks_binary" "$bundle_dir/Contents/Helpers/OpenIslandHooks"
 command cp "$hooks_binary" "$bundle_dir/Contents/Helpers/OpenIslandAntigravityHooks"
 command cp "$setup_binary" "$bundle_dir/Contents/Helpers/OpenIslandSetup"
 command cp "$brand_icon" "$bundle_dir/Contents/Resources/GlowIsland.icns"
-command cp "$repo_root/LICENSE" "$repo_root/NOTICE" "$bundle_dir/Contents/Resources/"
+command cp "$repo_root/LICENSE" "$repo_root/NOTICE" "$repo_root/THIRD_PARTY_NOTICES" "$bundle_dir/Contents/Resources/"
 chmod +x "$bundle_binary" "$bundle_dir/Contents/Helpers/OpenIslandHooks" "$bundle_dir/Contents/Helpers/OpenIslandSetup"
 
 # Copy SPM resource bundle to .app root — SPM's generated Bundle.module accessor
