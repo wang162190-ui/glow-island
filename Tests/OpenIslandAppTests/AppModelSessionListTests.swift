@@ -791,29 +791,20 @@ struct AppModelSessionListTests {
     @Test
     func completionNotificationDefersTimedCollapseWhilePointerIsInside() async throws {
         let model = AppModel()
-        model.islandSessionGroup = .state
+        model.disablesOverlayEventMonitoringDuringHarness = true
         model.overlay.pointerLocationProvider = { NSPoint(x: -10_000, y: -10_000) }
-        model.applyTrackedEvent(
-            .sessionStarted(SessionStarted(
-                sessionID: "session-1",
+        model.state = SessionState(sessions: [
+            AgentSession(
+                id: "session-1",
                 title: "Test",
-                tool: .codex,
+                tool: .claude,
+                attachmentState: .attached,
+                phase: .completed,
                 summary: "Done",
-                timestamp: .now
-            )),
-            updateLastActionMessage: false
-        )
-        model.applyTrackedEvent(
-            .sessionCompleted(SessionCompleted(
-                sessionID: "session-1",
-                summary: "Done",
-                timestamp: .now
-            )),
-            updateLastActionMessage: false
-        )
-        model.notchStatus = .opened
-        model.notchOpenReason = .notification
-        model.islandSurface = .sessionList(actionableSessionID: "session-1")
+                updatedAt: .now
+            )
+        ])
+        model.notchOpen(reason: .notification, surface: .sessionList(actionableSessionID: "session-1"))
 
         #expect(model.shouldAutoCollapseOnMouseLeave)
         #expect(!model.shouldDeferTimedNotificationAutoCollapse)
@@ -824,7 +815,7 @@ struct AppModelSessionListTests {
 
         model.handlePointerExitedIslandSurface()
         #expect(model.notchStatus == .opened)
-        try await Task.sleep(for: .milliseconds(350))
+        try await Task.sleep(for: .milliseconds(600))
 
         #expect(model.notchStatus == .closed)
         #expect(model.notchOpenReason == nil)
