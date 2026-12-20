@@ -797,7 +797,7 @@ struct AppModelSessionListTests {
             AgentSession(
                 id: "session-1",
                 title: "Test",
-                tool: .claude,
+                tool: .claudeCode,
                 attachmentState: .attached,
                 phase: .completed,
                 summary: "Done",
