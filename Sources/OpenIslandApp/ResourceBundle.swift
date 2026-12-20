@@ -25,8 +25,12 @@ enum ResourceBundle {
             }
         }
 
-        // Last resort: SPM's generated accessor (works in dev via hardcoded .build/ path)
+        #if SWIFT_PACKAGE
+        // SwiftPM tests and command-line builds run outside an app bundle.
+        return Bundle.module
+        #else
         return Bundle.main
+        #endif
     }()
 }
 

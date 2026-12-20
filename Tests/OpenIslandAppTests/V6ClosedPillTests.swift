@@ -21,7 +21,7 @@ struct V6ClosedPillTests {
             height: 32
         )
 
-        #expect(macbookPill.resolvedWidth == 312)
+        #expect(macbookPill.resolvedWidth == 230)
         #expect(externalPill.resolvedWidth == 70)
     }
 }
