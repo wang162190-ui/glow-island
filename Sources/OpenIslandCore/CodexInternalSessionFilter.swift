@@ -11,16 +11,26 @@ public enum CodexInternalSessionFilter {
     }
 
     public static func isInternalReview(transcriptPath: String?) -> Bool {
+        shouldSkipSession(transcriptPath: transcriptPath, checkEmptySide: false)
+    }
+
+    package static func shouldSkipSession(transcriptPath: String?, checkEmptySide: Bool = true) -> Bool {
         guard let transcriptPath,
               let handle = FileHandle(forReadingAtPath: transcriptPath) else { return false }
         defer { try? handle.close() }
         // session_meta is the first record. Bound reads even for large histories;
         // missing, incomplete or unfamiliar metadata must preserve the session.
-        guard let data = try? handle.read(upToCount: 256 * 1_024),
+        let limit = 256 * 1_024
+        guard let data = try? handle.read(upToCount: limit),
               let line = data.split(separator: 10, maxSplits: 1).first,
               let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
               object["type"] as? String == "session_meta",
               let payload = object["payload"] as? [String: Any] else { return false }
-        return isInternalReview(metadata: payload)
+        if isInternalReview(metadata: payload) { return true }
+        // Recheck old cached rows against their actual transcript. A truncated
+        // prefix cannot establish that a thread has never had a turn.
+        guard checkEmptySide, payload["attached_thread"] as? Bool == true,
+              data.count < limit else { return false }
+        return !CodexRolloutReducer.hasSideTurn(in: data.dropFirst(line.count + 1))
     }
 }

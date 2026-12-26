@@ -8,6 +8,10 @@ Changes as of 2026-12-20 include the Glow Island branding, Codex and Antigravity
 desktop tabs, independent project filters, per-conversation unread rounds,
 in-memory reply excerpts, and native panel layout and hover fixes.
 
+Changes as of 2026-12-26 include cross-chat titles, per-turn unread recovery,
+empty side chat filtering, model and reasoning effort labels, subagent cards,
+and five-hour usage indicators.
+
 The modified work is distributed under the GNU General Public License,
 version 3. See LICENSE. The program is provided without warranty as described
 in that license.

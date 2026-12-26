@@ -125,6 +125,8 @@ final class OverlayPanelController {
         panel.becomesKeyOnlyIfNeeded = false
         panel.level = .statusBar
         panel.sharingType = .readOnly
+        // A borderless NSPanel does not adopt SwiftUI's preferred color scheme in light mode.
+        panel.appearance = NSAppearance(named: .darkAqua)
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
@@ -509,7 +511,7 @@ final class OverlayPanelController {
             )
         }
 
-        let compact = model.glowCompact && model.glowNoUsage
+        let compact = model.glowCompact
         let toast = model.notchOpenReason == .notification && model.activeIslandCardSession?.phase == .completed
         // The notch shape curves inward on both sides of the visible list.
         let listWidth: CGFloat = 470 + (screen.safeAreaInsets.top > 0 ? 2 * NotchShape.openedTopRadius : 0)
@@ -550,8 +552,11 @@ final class OverlayPanelController {
         )
 
         if model.glowCompact && model.notchOpenReason != .notification {
+            let subagents = model.codexSubagents
             let rows = visibleSessions.reduce(CGFloat.zero) { total, session in
-                total + (session.phase.requiresAttention ? 175 : 70)
+                let count = subagents[session.id.lowercased()]?.count ?? 0
+                let card = count == 0 ? 0 : 42 + (model.expandedSubagentParent == session.id ? count * 54 : 0)
+                return total + CGFloat((session.phase.requiresAttention ? 175 : 70) + card)
             }
             let headings = model.islandSessionSections.filter { !$0.title.isEmpty }.count
             let expanded = model.glowReading.flatMap { model.inbox.rows[$0] } ?? []

@@ -61,7 +61,7 @@ final class SessionDiscoveryCoordinator {
     private let antigravitySessionRegistry: AntigravitySessionRegistry
 
     @ObservationIgnored
-    let codexRolloutWatcher = CodexRolloutWatcher()
+    let codexRolloutWatcher: CodexRolloutWatcher
 
     @ObservationIgnored
     private let codexRolloutDiscovery = CodexRolloutDiscovery()
@@ -92,6 +92,7 @@ final class SessionDiscoveryCoordinator {
 
     init(antigravitySessionRegistry: AntigravitySessionRegistry = AntigravitySessionRegistry()) {
         self.antigravitySessionRegistry = antigravitySessionRegistry
+        codexRolloutWatcher = CodexRolloutWatcher(discovery: codexRolloutDiscovery)
     }
 
     private var state: SessionState {
@@ -307,7 +308,14 @@ final class SessionDiscoveryCoordinator {
         } else {
             merged.jumpTarget = existing.jumpTarget ?? discovered.jumpTarget
         }
-        merged.codexMetadata = mergeCodexMetadata(existing.codexMetadata, discovered.codexMetadata)
+        if discovered.codexMetadata?.subagent != nil {
+            // The child fold is complete. Never fill a new turn with the prior turn's result or model.
+            if discoveredIsNewer || existing.codexMetadata?.subagent == nil {
+                merged.codexMetadata = discovered.codexMetadata
+            }
+        } else {
+            merged.codexMetadata = mergeCodexMetadata(existing.codexMetadata, discovered.codexMetadata)
+        }
         merged.claudeMetadata = mergeClaudeMetadata(existing.claudeMetadata, discovered.claudeMetadata)
         merged.openCodeMetadata = mergeOpenCodeMetadata(existing.openCodeMetadata, discovered.openCodeMetadata)
         merged.cursorMetadata = mergeCursorMetadata(existing.cursorMetadata, discovered.cursorMetadata)
@@ -424,7 +432,9 @@ final class SessionDiscoveryCoordinator {
             lastUserPrompt: discovered.lastUserPrompt ?? existing.lastUserPrompt,
             lastAssistantMessage: discovered.lastAssistantMessage ?? existing.lastAssistantMessage,
             currentTool: discovered.currentTool ?? existing.currentTool,
-            currentCommandPreview: discovered.currentCommandPreview ?? existing.currentCommandPreview
+            currentCommandPreview: discovered.currentCommandPreview ?? existing.currentCommandPreview,
+            modelSettings: discovered.modelSettings ?? existing.modelSettings,
+            subagent: discovered.subagent ?? existing.subagent
         )
         return merged.isEmpty ? nil : merged
     }

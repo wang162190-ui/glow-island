@@ -3,6 +3,216 @@ import Testing
 @testable import OpenIslandCore
 
 struct CodexSessionTrackingTests {
+    @Test func unreadRolloutsRecoverOnlyRequestedDesktopTurnsWithoutCreatingLiveSessions() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID().uuidString, other = UUID().uuidString, link = UUID().uuidString
+        let header = sessionMetaLine(sessionID: id, timestamp: "2026-04-02T04:03:44.000Z",
+                                     cwd: root.path, originator: "Codex Desktop")
+        let first = root.appendingPathComponent("rollout-\(id).jsonl")
+        let rotated = root.appendingPathComponent("rollout-\(id)_\(UUID().uuidString).jsonl")
+        let prompt = #"{"type":"response_item","payload":{"type":"function_call_output","id":"fco_1","namespace":"codex_app","name":"create_thread","output":"<codex_delegation><source_thread_id>aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa</source_thread_id><input>首轮问题</input></codex_delegation>"}}"#
+        let early = #"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"old","last_agent_message":"第一轮"}}"#
+        let latest = #"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"new","last_agent_message":"第二轮"}}"#
+        let noise = #"{"type":"response_item","payload":{"type":"function_call_output","turn_id":"other","last_agent_message":"private"}}"#
+        let padding = String(repeating: " ", count: 300_000)
+        try [header, prompt, early, padding, ""].joined(separator: "\n").write(to: first, atomically: true, encoding: .utf8)
+        try [header, noise, latest, ""].joined(separator: "\n").write(to: rotated, atomically: true, encoding: .utf8)
+        try FileManager.default.copyItem(at: first, to: root.appendingPathComponent("rollout-\(other).jsonl"))
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("rollout-\(link).jsonl"), withDestinationURL: first)
+        let discovery = CodexRolloutDiscovery(rootURL: root, maxFiles: 0)
+        let sources = discovery.unreadSources(for: [id, other, link])
+        #expect(sources.count == 1)
+        let source = try #require(sources[id])
+        #expect(source.title == "首轮问题")
+        #expect(source.replies(for: ["new", "old"], expanded: false) == ["new": "第二轮"])
+        #expect(source.replies(for: ["new", "old", "other"], expanded: true) == ["new": "第二轮", "old": "第一轮"])
+        #expect(source.replies(for: ["other"], expanded: true).isEmpty)
+        let replacement = header.replacingOccurrences(of: id, with: other) + "\n" + latest + "\n"
+        try replacement.write(to: rotated, atomically: true, encoding: .utf8)
+        #expect(source.replies(for: ["new"], expanded: true).isEmpty)
+        #expect(discovery.discoverRecentSessions().isEmpty)
+    }
+
+    @Test func delegatedPromptIsVisibleOnceAndCompletionStaysCompleted() {
+        let output = """
+        <codex_delegation>
+          <source_thread_id>aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa</source_thread_id>
+          <input># Files mentioned by the user:
+        document.txt
+        ## My request:
+        核对 A &amp; B
+        的数据</input>
+        </codex_delegation>
+        """
+        var item: [String: Any] = ["type": "function_call_output", "name": "send_message_to_thread",
+            "namespace": "codex_app", "id": "fco_1", "output": output]
+        let time = "2026-04-02T04:03:44.000Z"
+        let direct = rolloutLine(timestamp: time, type: "response_item", payload: item)
+        let created = direct.replacingOccurrences(of: "send_message_to_thread", with: "create_thread")
+        item["padding"] = String(repeating: "x", count: 70_000)
+        let large = rolloutLine(timestamp: time, type: "response_item", payload: item)
+        item["padding"] = nil
+        item["kind"] = "delegation"
+        item["type"] = "FunctionCallOutput"
+        let mirror = rolloutLine(timestamp: time, type: "event_msg", payload: ["type": "item_completed", "item": item])
+        for lines in [[direct], [created], [mirror], [direct, mirror], [large]] {
+            var state = CodexRolloutReducer.snapshot(for: lines)
+            #expect(state.initialUserPrompt == "核对 A & B 的数据")
+            #expect(state.lastUserPrompt == state.initialUserPrompt)
+            #expect(state.metadata.finalExcerpt == nil)
+            CodexRolloutReducer.apply(line: #"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":"已核对"}}"#, to: &state)
+            let completed = state
+            CodexRolloutReducer.apply(line: mirror, to: &state)
+            #expect(state.isCompleted)
+            #expect(state.metadata.finalExcerpt == "已核对")
+            #expect(CodexRolloutReducer.events(from: completed, to: state, sessionID: "side", transcriptPath: "test").isEmpty)
+        }
+    }
+
+    @Test func ordinaryToolOutputsAndMalformedDelegationsCannotBecomeTitles() {
+        let output = "<codex_delegation><source_thread_id>aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa</source_thread_id><input>private</input></codex_delegation>"
+        let item: [String: Any] = ["type": "function_call_output", "name": "send_message_to_thread",
+                                  "namespace": "codex_app", "id": "fco_1", "output": output]
+        let changes: [[String: Any]] = [
+            ["namespace": "other"], ["name": "exec_command"], ["call_id": "sender-call"],
+            ["type": "custom_tool_call_output"], ["output": "log: " + output],
+            ["output": output.replacingOccurrences(of: "private", with: "<environment_context>secret")],
+            ["output": output.replacingOccurrences(of: "aaaaaaaa-", with: "")],
+            ["output": String(output.dropLast())], ["output": output + output]
+        ]
+        for change in changes {
+            let line = rolloutLine(timestamp: "2026-04-02T04:03:44.000Z", type: "response_item",
+                                   payload: item.merging(change) { _, new in new })
+            let snapshot = CodexRolloutReducer.snapshot(for: [line])
+            #expect(snapshot.initialUserPrompt == nil)
+            #expect(snapshot.lastUserPrompt == nil)
+        }
+    }
+
+    @Test func delegatedPromptSurvivesPartialStopHookMetadata() {
+        var state = SessionState()
+        let metadata = CodexSessionMetadata(transcriptPath: "/side.jsonl", initialUserPrompt: "问题", lastUserPrompt: "追问")
+        state.apply(.sessionStarted(SessionStarted(sessionID: "side", title: "Codex", tool: .codex,
+            summary: "Running", timestamp: .now, codexMetadata: metadata)))
+        state.apply(.sessionMetadataUpdated(.init(sessionID: "side",
+            codexMetadata: .init(transcriptPath: "/side.jsonl", lastAssistantMessage: "回复"), timestamp: .now)))
+        #expect(state.session(id: "side")?.initialUserPromptText == "问题")
+        #expect(state.session(id: "side")?.latestUserPromptText == "追问")
+        #expect(state.session(id: "side")?.codexMetadata?.lastAssistantMessage == "回复")
+    }
+
+    @Test func missingCompletionTextUsesOnlyAnExplicitFinalAnswerForThatTurn() {
+        let start = #"{"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"#
+        let final = #"{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"真实结论"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}"#
+        let mirror = #"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"AgentMessage","phase":"final_answer","content":[{"type":"Text","text":"真实结论"}]}}}"#
+        let done = #"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":"  "}}"#
+        for answer in [final, mirror] {
+            let before = CodexRolloutReducer.snapshot(for: [start, answer])
+            #expect(before.metadata.finalExcerpt == nil)
+            var after = before
+            CodexRolloutReducer.apply(line: done, to: &after)
+            #expect(after.metadata.finalExcerpt == "真实结论")
+            let events = CodexRolloutReducer.events(from: before, to: after, sessionID: "test", transcriptPath: "test")
+            guard case let .sessionCompleted(result) = events.last else { Issue.record("missing completion"); return }
+            #expect(result.finalExcerpt == "真实结论")
+            #expect(result.resultTurnID == "t1")
+            #expect(CodexRolloutReducer.snapshot(for: [start, done, answer]).metadata.finalExcerpt == "真实结论")
+            #expect(CodexRolloutReducer.snapshot(for: [start, answer, done.replacingOccurrences(of: "  ", with: "权威结果")]).metadata.finalExcerpt == "权威结果")
+        }
+        for lines in [[final, start, done], [final, done.replacingOccurrences(of: "t1", with: "t2")],
+                      [final.replacingOccurrences(of: "final_answer", with: "commentary"), done],
+                      [final, #"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#]] {
+            #expect(CodexRolloutReducer.snapshot(for: lines).metadata.finalExcerpt == nil)
+        }
+    }
+
+    @Test func subagentSkipsForkedTurnsAndKeepsOnlyItsFinalReplyInMemory() throws {
+        let inherited = [
+            #"{"type":"session_meta","payload":{"id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","parent_thread_id":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb","subagent_history_start_ordinal":3}}"#,
+            #"{"type":"session_meta","payload":{"id":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"}}"#,
+            #"{"type":"turn_context","payload":{"model":"parent","effort":"high"}}"#,
+            #"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"parent reply"}}"#
+        ]
+        var snapshot = CodexRolloutReducer.snapshot(for: inherited)
+        #expect(snapshot.modelSettings == nil)
+        #expect(!snapshot.isCompleted)
+        #expect(snapshot.metadata.finalExcerpt == nil)
+        CodexRolloutReducer.apply(line: #"{"type":"turn_context","payload":{"model":"child","effort":"ultra"}}"#, to: &snapshot)
+        CodexRolloutReducer.apply(line: #"{"type":"event_msg","payload":{"type":"agent_message","message":"intermediate"}}"#, to: &snapshot)
+        #expect(snapshot.metadata.finalExcerpt == nil)
+        let previous = snapshot
+        CodexRolloutReducer.apply(line: #"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"child reply"}}"#, to: &snapshot)
+        #expect(snapshot.modelSettings?.name == "child")
+        #expect(snapshot.modelSettings?.effort == "ultra")
+        #expect(snapshot.metadata.finalExcerpt == "child reply")
+        let events = CodexRolloutReducer.events(from: previous, to: snapshot, sessionID: "child", transcriptPath: "child.jsonl")
+        guard case .sessionMetadataUpdated(let update) = events.first else { Issue.record("missing metadata"); return }
+        #expect(update.codexMetadata.finalExcerpt == "child reply")
+        var metadata = snapshot.metadata
+        metadata.lastAssistantMessage = nil
+        let data = try JSONEncoder().encode(metadata)
+        #expect(!String(decoding: data, as: UTF8.self).contains("child reply"))
+        CodexRolloutReducer.apply(line: #"{"type":"event_msg","payload":{"type":"task_started"}}"#, to: &snapshot)
+        #expect(snapshot.metadata.finalExcerpt == nil)
+        #expect(snapshot.modelSettings == nil)
+        CodexRolloutReducer.apply(line: #"{"type":"turn_context","payload":{"model":"child","effort":"low"}}"#, to: &snapshot)
+        CodexRolloutReducer.apply(line: #"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#, to: &snapshot)
+        #expect(snapshot.metadata.finalExcerpt == nil)
+    }
+
+    @Test func liveChildResumesAtOwnBoundaryWithoutReplayingParentCompletion() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("rollout-child.jsonl")
+        let id = UUID().uuidString
+        let header = rolloutLine(timestamp: "2026-04-02T04:03:44.000Z", type: "session_meta", payload: [
+            "id": id, "cwd": root.path, "parent_thread_id": UUID().uuidString,
+            "subagent_history_start_ordinal": 2, "originator": "Codex Desktop"
+        ])
+        let fork = [header,
+            #"{"type":"turn_context","payload":{"model":"parent","effort":"high"}}"#,
+            #"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"parent result"}}"#
+        ].joined(separator: "\n") + "\n"
+        try Data(fork.utf8).write(to: file)
+        let discovery = CodexRolloutDiscovery(rootURL: root)
+        let child = try #require(discovery.discoverRecentSessions().first)
+        #expect(child.codexMetadata?.modelSettings == nil)
+        #expect(child.codexMetadata?.finalExcerpt == nil)
+        let recorder = EventRecorder()
+        let watcher = CodexRolloutWatcher(pollInterval: 0.02, initialReadLimit: 160, discovery: discovery)
+        defer { watcher.stop() }
+        watcher.eventHandler = { event in Task { await recorder.append(event) } }
+        watcher.sync(targets: [CodexRolloutWatchTarget(sessionID: child.sessionID, transcriptPath: file.path)])
+        try appendRolloutLine(#"{"type":"turn_context","payload":{"model":"child","reasoning_effort":"low"}}"#, to: file)
+        try appendRolloutLine(#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"child result"}}"#, to: file)
+        try await Task.sleep(for: .milliseconds(200))
+        let events = await recorder.snapshot()
+        #expect(events.compactMap { $0.trackedSessionCompletion?.finalExcerpt } == ["child result"])
+        let result = events.compactMap(\.trackedMetadataUpdate).first { $0.codexMetadata.finalExcerpt != nil }
+        #expect(result?.codexMetadata.modelSettings?.effort == "low")
+    }
+
+    @Test func modelSettingsFollowLatestTurnWithoutInheritingEffort() throws {
+        let previous = CodexRolloutReducer.snapshot(for: [
+            #"{"type":"turn_context","payload":{"model":"example-a","effort":"xhigh"}}"#
+        ])
+        var next = previous
+        CodexRolloutReducer.apply(
+            line: #"{"type":"turn_context","payload":{"model":"example-b"}}"#, to: &next
+        )
+        #expect(previous.metadata.modelSettings?.effort == "xhigh")
+        #expect(next.metadata.modelSettings?.name == "example-b")
+        #expect(next.metadata.modelSettings?.effort == nil)
+        let archived = try JSONEncoder().encode(next.metadata)
+        let restored = try JSONDecoder().decode(CodexSessionMetadata.self, from: archived)
+        #expect(restored.modelSettings == next.metadata.modelSettings)
+        let older = try JSONDecoder().decode(CodexSessionMetadata.self, from: Data("{}".utf8))
+        #expect(older.modelSettings == nil)
+    }
+
     @Test
     func largeToolBodiesPreservePhaseAndTimestamp() {
         for kind in ["reasoning", "function_call_output", "custom_tool_call_output", "tool_search_output"] {

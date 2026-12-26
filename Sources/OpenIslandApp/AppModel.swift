@@ -817,10 +817,14 @@ final class AppModel {
         let live = sessionBuckets.primary
         guard !glowSaved.isEmpty else { return live }
         let ids = Set(live.map(\.id))
-        let missing = glowSaved.values.filter { !ids.contains($0.sessionID) }
+        let missing = glowSaved.values.filter { !ids.contains($0.sessionID) && state.session(id: $0.sessionID)?.isSubagentSession != true }
         return live + missing.sorted { $0.updatedAt > $1.updatedAt }.map { record in
             var session = record.session
-            if session.id.hasPrefix("antigravity:") { session.tool = .antigravity }
+            if session.id.hasPrefix("antigravity:") {
+                session.tool = .antigravity
+            } else if let title = state.session(id: session.id)?.initialUserPromptText ?? unreadSources[session.id]?.title {
+                session.codexMetadata = CodexSessionMetadata(initialUserPrompt: title)
+            }
             return session
         }
     }
@@ -881,6 +885,20 @@ final class AppModel {
         didSet { if oldValue != glowHover { refreshOverlayPlacementIfVisible() } }
     }
 
+    private var unreadSources: [String: CodexRolloutDiscovery.UnreadSource] = [:]
+
+    func fillUnreadExcerpts(_ id: String, expanded: Bool) async {
+        guard let source = unreadSources[id], let turns = inbox.rows[id] else { return }
+        let missing = Set(turns.prefix(expanded ? turns.count : 1).filter { $0.excerpt == nil }.map(\.id))
+        guard !missing.isEmpty else { return }
+        let task = Task.detached(priority: .utility) { source.replies(for: missing, expanded: expanded) }
+        let replies = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        guard !Task.isCancelled, !replies.isEmpty else { return }
+        var updated = inbox
+        for (turn, message) in replies { updated.fill(id, id: turn, message: message) }
+        inbox = updated
+    }
+
     // Keep only navigation metadata when normal session discovery expires.
     private var glowSaved: [String: CodexTrackedSessionRecord] = [:] {
         didSet {
@@ -926,6 +944,7 @@ final class AppModel {
         glowResults.sync(id, time: inbox.rows[id]?.first?.time)
         if inbox.rows[id] == nil {
             glowSaved[id] = nil
+            unreadSources[id] = nil
             if glowReading == id { glowReading = nil }
         }
         refreshOverlayPlacementIfVisible()
@@ -935,11 +954,6 @@ final class AppModel {
         didSet {
             if oldValue != glowHistory { refreshOverlayPlacementIfVisible() }
         }
-    }
-
-    var glowNoUsage: Bool {
-        islandUsageDisplay == .hidden || (claudeUsageSnapshot?.isEmpty != false &&
-            (!showCodexUsage || codexUsageSnapshot?.isEmpty != false))
     }
 
     var glowCompact: Bool {
@@ -961,6 +975,19 @@ final class AppModel {
     var glowPicker = false {
         didSet { if oldValue != glowPicker { refreshOverlayPlacementIfVisible() } }
     }
+    var expandedSubagentParent: String? {
+        didSet {
+            if oldValue != expandedSubagentParent { refreshOverlayPlacementIfVisible() }
+        }
+    }
+
+    var codexSubagents: [String: [AgentSession]] {
+        let children = state.sessions.filter { $0.tool == .codex && $0.codexMetadata?.subagent != nil }
+        return Dictionary(grouping: children.sorted { $0.updatedAt > $1.updatedAt }) {
+            $0.codexMetadata?.subagent?.parentID ?? ""
+        }
+    }
+
     var glowReading: String? {
         didSet { if oldValue != glowReading { refreshOverlayPlacementIfVisible() } }
     }
@@ -1371,11 +1398,16 @@ final class AppModel {
         if loadRuntimeState {
             isResolvingInitialLiveSessions = true
 
+            let unreadIDs = Set(inbox.rows.keys.filter { UUID(uuidString: $0) != nil })
             Task.detached(priority: .utility) { [weak self] in
                 guard let self else { return }
                 let payload = self.discovery.loadStartupDiscoveryPayload()
                 await MainActor.run {
                     self.applyStartupDiscoveryPayload(payload)
+                }
+                let sources = CodexRolloutDiscovery().unreadSources(for: unreadIDs)
+                await MainActor.run {
+                    self.unreadSources = sources.filter { self.inbox.rows[$0.key] != nil }
                 }
             }
 
@@ -1840,7 +1872,7 @@ final class AppModel {
 
         if case let .sessionCompleted(done) = event, let turn = done.resultTurnID,
            inbox.contains(done.sessionID, id: turn) {
-            if inbox.rows[done.sessionID]?.first?.id == turn { inbox.fill(done.sessionID, id: turn, message: done.finalExcerpt) }
+            inbox.fill(done.sessionID, id: turn, message: done.finalExcerpt)
             return
         }
         state.apply(event)

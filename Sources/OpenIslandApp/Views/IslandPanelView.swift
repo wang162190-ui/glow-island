@@ -93,6 +93,7 @@ private struct ConditionalDrawingGroup: ViewModifier {
 // MARK: - Main island view
 
 struct IslandPanelView: View {
+    @State private var antigravityQuotaCache = AntigravityQuotaCache()
     private static let headerControlButtonSize: CGFloat = 22
     private static let headerControlSpacing: CGFloat = 8
     private static let headerHorizontalPadding: CGFloat = 18
@@ -199,6 +200,18 @@ struct IslandPanelView: View {
         }
         .onChange(of: finishing) { _, active in
             if isOpened { openedForFinish = active }
+        }
+        .task {
+            while !Task.isCancelled {
+                if model.islandUsageDisplay == .compact {
+                    let reading = await Task.detached(priority: .utility) { AntigravityUsageAccessibility.read() }.value
+                    guard !Task.isCancelled else { return }
+                    antigravityQuotaCache.record(reading)
+                } else {
+                    antigravityQuotaCache = AntigravityQuotaCache()
+                }
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            }
         }
         .onChange(of: model.notchStatus) { _, status in
             if status == .closed {
@@ -341,6 +354,10 @@ struct IslandPanelView: View {
         }
         .scaleEffect(isPopping ? 1.04 : 1, anchor: .top)
         .animation(popAnimation, value: isPopping)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("展开微光岛，" + model.glowSignal().label)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { model.notchOpen(reason: .click) }
     }
 
     // MARK: - Opened surface
@@ -441,9 +458,16 @@ struct IslandPanelView: View {
 
     @ViewBuilder
     private var openedHeaderContent: some View {
-        if model.glowCompact && model.glowNoUsage {
+        if model.glowCompact {
             HStack {
-                UnifiedBars(mode: model.islandClosedMode, tint: Color(red: 0.66, green: 0.8, blue: 1))
+                if model.islandUsageDisplay == .compact {
+                    let activeModel = model.glowClientSessions
+                        .filter { $0.phase == .running }
+                        .max { $0.updatedAt < $1.updatedAt }?.antigravityMetadata?.modelName
+                    GlowQuotaView(client: model.glowClient, currentModel: activeModel, antigravityCache: antigravityQuotaCache)
+                } else {
+                    UnifiedBars(mode: model.islandClosedMode, tint: Color(red: 0.66, green: 0.8, blue: 1))
+                }
                 Spacer()
                 let signal = model.glowSignal(filtered: !isNotificationMode)
                 if !signal.isEmpty { GlowSignalView(signal: signal) }
@@ -711,8 +735,10 @@ struct IslandPanelView: View {
                         HStack(spacing: 12) {
                             GlowFinish(tint: model.finishTint, rays: model.glowRemaining > 0, listRow: true)
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(target.tool.displayName + (model.glowResults.gold ? " · 全部已完成" : " · 已完成"))
-                                    .font(.system(size: 13, weight: .medium)).foregroundStyle(model.finishTint)
+                                let prompt = hideContent ? nil : target.glowCompletionPrompt
+                                let status = model.glowResults.gold ? " · 全部已完成" : " · 已完成"
+                                Text(verbatim: target.tool.displayName + status + (prompt.map { " · " + $0 } ?? ""))
+                                    .font(.system(size: 13, weight: .medium)).foregroundStyle(model.finishTint).lineLimit(1)
                                 if !hideContent {
                                     Text(verbatim: turn.excerpt ?? target.spotlightWorkspaceName)
                                         .font(.system(size: 12)).lineLimit(2)
@@ -837,9 +863,81 @@ struct IslandPanelView: View {
         }
     }
 
+    private func subagentCard(parent: String, children: [AgentSession]) -> some View {
+        let expanded = model.expandedSubagentParent == parent
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                model.expandedSubagentParent = expanded ? nil : parent
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                    Text("子 Agent")
+                    Text(children.count.formatted())
+                        .monospacedDigit()
+                        .padding(.horizontal, 6)
+                        .background(.white.opacity(0.10), in: Capsule())
+                    Spacer()
+                    Text(expanded ? "最近活动优先" : "查看分工").foregroundStyle(.secondary)
+                }
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color(red: 0.78, green: 0.88, blue: 1))
+                .padding(.horizontal, 12)
+                .frame(height: 34)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "已展开" : "已收起")
+
+            if expanded {
+                ForEach(Array(children.enumerated()), id: \.element.id) { index, child in
+                    let identity = child.codexMetadata?.subagent
+                    let name = hideContent ? "子 Agent \(index + 1)" : (identity?.nickname ?? "子 Agent \(index + 1)")
+                    let title = !hideContent && identity?.role?.isEmpty == false
+                        ? "\(name) · \(identity?.role ?? "")" : name
+                    let completed = child.phase == .completed
+                    VStack(alignment: .leading, spacing: 0) {
+                        Rectangle().fill(.white.opacity(0.07)).frame(height: 1)
+                        HStack(spacing: 10) {
+                            Image(systemName: completed ? "checkmark.circle" : "circle.dotted")
+                                .foregroundStyle(completed ? .mint : .blue.opacity(0.9))
+                                .frame(width: 22)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 7) {
+                                    Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                                        .foregroundStyle(.white.opacity(0.94))
+                                    if !hideContent { RecordedModelBadge(session: child).layoutPriority(1) }
+                                }
+                                HStack(spacing: 7) {
+                                    Text(child.phase == .completed ? "已完成" : child.phase == .running ? "进行中" : "待处理")
+                                        .fixedSize()
+                                    if completed, !hideContent, let excerpt = GlowInbox.excerpt(child.codexMetadata?.finalExcerpt) {
+                                        Text(verbatim: "· " + excerpt)
+                                            .lineLimit(1).truncationMode(.tail)
+                                            .help(Text(verbatim: excerpt))
+                                    }
+                                }
+                                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.68))
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 53)
+                    }
+                }
+            }
+        }
+        .background(.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
+        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.11)) }
+        .padding(.leading, sessionListSideInset + 36)
+        .padding(.trailing, sessionListSideInset)
+        .padding(.bottom, 8)
+    }
+
     @ViewBuilder
     private func sessionRowsContent(referenceDate: Date) -> some View {
         let sections = model.islandSessionSections
+        let subagents = model.glowCompact ? model.codexSubagents : [:]
         let recent = Set(sections.flatMap(\.sessions).filter { $0.phase == .completed }
             .sorted { $0.updatedAt > $1.updatedAt }.prefix(3).map(\.id))
         ForEach(sections) { section in
@@ -874,6 +972,9 @@ struct IslandPanelView: View {
                         onJump: { model.jumpToSession(session) },
                         onDismiss: session.isRemote ? { model.dismissSession(session.id) } : nil
                     )
+                    if let children = subagents[session.id.lowercased()], !children.isEmpty {
+                        subagentCard(parent: session.id, children: children)
+                    }
                 }
             }
         }
@@ -976,7 +1077,7 @@ struct IslandPanelView: View {
                     }.frame(minHeight: 30).contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 Spacer()
-                if model.glowNoUsage {
+                if model.glowCompact {
                     if extraControls {
                         openedHeaderButtons
                     } else {
@@ -1593,6 +1694,7 @@ private struct IslandSessionRow: View {
 
             if model.glowCompact && presentation == .list && !hideContent && !rounds.isEmpty && (readingResult || model.glowHover == session.id) {
                 roundDetails
+                    .task(id: readingResult) { await model.fillUnreadExcerpts(session.id, expanded: readingResult) }
             } else if showsDetail && !(model.glowCompact && session.phase == .completed) {
                 rowAuxiliaryDetails(presence: presence)
 
@@ -1742,10 +1844,14 @@ private struct IslandSessionRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                if !showsDetail {
-                    Text(compactState)
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(readRow ? Color(red: 0.88, green: 0.92, blue: 1).opacity(0.55) : .white.opacity(0.63))
+                if !showsDetail || model.glowCompact {
+                    HStack(spacing: 7) {
+                        Text(compactState)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(readRow ? Color(red: 0.88, green: 0.92, blue: 1).opacity(0.55) : .white.opacity(0.63))
+                            .fixedSize()
+                        if !hideContent { RecordedModelBadge(session: session) }
+                    }
                 } else if !model.glowCompact, let promptLine = summaryPromptLineText {
                     Text(promptLine)
                         .font(.system(size: 11.2, weight: .medium))
@@ -1946,6 +2052,12 @@ private struct IslandSessionRow: View {
             return session.spotlightWorkspaceName + " · " + (model.desktopTitles[session.id] ?? fallback)
         }
         if presentation == .notification, session.phase == .completed {
+            if model.glowCompact, let prompt = session.glowCompletionPrompt {
+                let workspace = session.spotlightWorkspaceName
+                if workspace == "/" || workspace.isEmpty { return prompt }
+                let label = workspace.count > 12 ? String(workspace.prefix(12)) + "…" : workspace
+                return label + " · " + prompt
+            }
             return notificationWorkspaceHeadlineText
         }
 
@@ -3314,5 +3426,28 @@ private struct DismissButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+    }
+}
+
+private struct RecordedModelBadge: View {
+    let session: AgentSession
+    private static let levels = ["none": "关闭", "minimal": "最低", "low": "低", "medium": "中",
+                                 "high": "高", "xhigh": "超高", "max": "最高", "ultra": "Ultra"]
+
+    var body: some View {
+        let settings = session.codexMetadata?.modelSettings
+        if let name = settings?.name ?? session.antigravityMetadata?.modelName {
+            let level = settings?.effort.flatMap { Self.levels[$0] }
+            HStack(spacing: 3) {
+                Text(verbatim: name).lineLimit(1).truncationMode(.middle)
+                if let level { Text(verbatim: "· " + level).fixedSize() }
+            }
+            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+            .foregroundStyle(Color(red: 0.78, green: 0.88, blue: 1))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(.white.opacity(0.075), in: RoundedRectangle(cornerRadius: 4))
+            .help(Text(verbatim: name + (level.map { " · " + $0 } ?? "")))
+        }
     }
 }

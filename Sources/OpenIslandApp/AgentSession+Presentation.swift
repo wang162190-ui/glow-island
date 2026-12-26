@@ -26,6 +26,7 @@ extension AgentSession {
     /// Note: `claudeMetadata.agentID` is NOT a reliable signal here because
     /// SubagentStart hooks set `agent_id` on the *parent* session's metadata.
     var isSubagentSession: Bool {
+        if codexMetadata?.subagent != nil { return true }
         if let path = claudeMetadata?.transcriptPath, path.contains("/subagents/") {
             return true
         }
@@ -195,6 +196,11 @@ extension AgentSession {
 
     var spotlightPromptText: String? {
         latestPromptText
+    }
+
+    var glowCompletionPrompt: String? {
+        guard tool == .codex else { return nil }
+        return latestPromptText ?? initialPromptText
     }
 
     var spotlightPromptLineText: String? {

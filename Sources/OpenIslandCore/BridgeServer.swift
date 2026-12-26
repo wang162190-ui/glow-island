@@ -519,7 +519,10 @@ public final class BridgeServer: @unchecked Sendable {
     }
 
     private func handleCodexHook(_ payload: CodexHookPayload, from clientID: UUID) {
-        if CodexInternalSessionFilter.isInternalReview(transcriptPath: payload.transcriptPath) {
+        // A real submit can arrive before the first turn reaches the rollout.
+        let checkEmptySide = payload.hookEventName == .sessionStart ||
+            (payload.hookEventName == .stop && !hasSession(id: payload.sessionID) && (payload.lastAssistantMessage ?? "").isEmpty)
+        if CodexInternalSessionFilter.shouldSkipSession(transcriptPath: payload.transcriptPath, checkEmptySide: checkEmptySide) {
             send(.response(.acknowledged), to: clientID)
             return
         }

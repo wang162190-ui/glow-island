@@ -69,7 +69,7 @@ public struct SessionState: Equatable, Sendable {
                 updatedAt: payload.timestamp,
                 firstSeenAt: previous?.firstSeenAt,
                 jumpTarget: payload.jumpTarget,
-                codexMetadata: payload.codexMetadata?.isEmpty == true ? nil : payload.codexMetadata,
+                codexMetadata: mergeCodexSubagent(payload.codexMetadata, previous: sessionsByID[payload.sessionID]?.codexMetadata),
                 claudeMetadata: payload.claudeMetadata?.isEmpty == true ? nil : payload.claudeMetadata,
                 geminiMetadata: payload.geminiMetadata?.isEmpty == true ? nil : payload.geminiMetadata,
                 openCodeMetadata: payload.openCodeMetadata?.isEmpty == true ? nil : payload.openCodeMetadata,
@@ -180,7 +180,7 @@ public struct SessionState: Equatable, Sendable {
                 return
             }
 
-            session.codexMetadata = payload.codexMetadata.isEmpty ? nil : payload.codexMetadata
+            session.codexMetadata = mergeCodexSubagent(payload.codexMetadata, previous: session.codexMetadata)
             session.updatedAt = payload.timestamp
             upsert(session)
 
@@ -575,4 +575,21 @@ public struct SessionState: Equatable, Sendable {
     private mutating func upsert(_ session: AgentSession) {
         sessionsByID[session.id] = session
     }
+}
+
+
+private func mergeCodexSubagent(
+    _ update: CodexSessionMetadata?, previous: CodexSessionMetadata?
+) -> CodexSessionMetadata? {
+    var metadata = update ?? CodexSessionMetadata()
+    metadata.subagent = metadata.subagent ?? previous?.subagent
+    // The Stop hook may only know the reply. Keep prompts learned from the rollout.
+    if metadata.subagent == nil, metadata.initialUserPrompt == nil {
+        metadata.initialUserPrompt = previous?.initialUserPrompt
+        metadata.lastUserPrompt = metadata.lastUserPrompt ?? previous?.lastUserPrompt
+    }
+    if metadata.subagent == nil || metadata.transcriptPath == nil {
+        metadata.modelSettings = metadata.modelSettings ?? previous?.modelSettings
+    }
+    return metadata.isEmpty ? nil : metadata
 }

@@ -1,6 +1,30 @@
 import Dispatch
 import Foundation
 
+public struct CodexModelSettings: Equatable, Codable, Sendable {
+    public let name: String
+    public let effort: String?
+}
+
+public struct CodexSubagent: Equatable, Codable, Sendable {
+    public let parentID: String
+    public let nickname: String?
+    public let role: String?
+
+    init?(sessionID: String, metadata: [String: Any]) {
+        let source = metadata["source"] as? [String: Any]
+        let subagent = source?["subagent"] as? [String: Any]
+        let spawn = subagent?["thread_spawn"] as? [String: Any]
+        let parent = metadata["parent_thread_id"] as? String ?? spawn?["parent_thread_id"] as? String
+        guard let parent, let uuid = UUID(uuidString: parent),
+              uuid.uuidString.lowercased() != sessionID.lowercased() else { return nil }
+        parentID = uuid.uuidString.lowercased()
+        nickname = (metadata["agent_nickname"] as? String ?? spawn?["agent_nickname"] as? String)
+            .map { String($0.prefix(48)) }
+        role = (spawn?["agent_role"] as? String).map { String($0.prefix(48)) }
+    }
+}
+
 public struct CodexSessionMetadata: Equatable, Codable, Sendable {
     public var transcriptPath: String?
     public var initialUserPrompt: String?
@@ -8,6 +32,15 @@ public struct CodexSessionMetadata: Equatable, Codable, Sendable {
     public var lastAssistantMessage: String?
     public var currentTool: String?
     public var currentCommandPreview: String?
+    public var modelSettings: CodexModelSettings?
+    public var subagent: CodexSubagent?
+    // Derived from the completion event only. Do not persist or relay reply excerpts.
+    package var finalExcerpt: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case transcriptPath, initialUserPrompt, lastUserPrompt, lastAssistantMessage
+        case currentTool, currentCommandPreview, modelSettings, subagent
+    }
 
     public init(
         transcriptPath: String? = nil,
@@ -15,7 +48,9 @@ public struct CodexSessionMetadata: Equatable, Codable, Sendable {
         lastUserPrompt: String? = nil,
         lastAssistantMessage: String? = nil,
         currentTool: String? = nil,
-        currentCommandPreview: String? = nil
+        currentCommandPreview: String? = nil,
+        modelSettings: CodexModelSettings? = nil,
+        subagent: CodexSubagent? = nil
     ) {
         self.transcriptPath = transcriptPath
         self.initialUserPrompt = initialUserPrompt
@@ -23,6 +58,8 @@ public struct CodexSessionMetadata: Equatable, Codable, Sendable {
         self.lastAssistantMessage = lastAssistantMessage
         self.currentTool = currentTool
         self.currentCommandPreview = currentCommandPreview
+        self.modelSettings = modelSettings
+        self.subagent = subagent
     }
 
     public var isEmpty: Bool {
@@ -32,6 +69,9 @@ public struct CodexSessionMetadata: Equatable, Codable, Sendable {
             && lastAssistantMessage == nil
             && currentTool == nil
             && currentCommandPreview == nil
+            && modelSettings == nil
+            && subagent == nil
+            && finalExcerpt == nil
     }
 
     package var sanitizedPrompts: Self {
@@ -157,7 +197,7 @@ public extension CodexTrackedSessionRecord {
 
     var shouldRestoreToLiveState: Bool {
         origin != .demo && !LegacyMockSessionIDs.all.contains(sessionID)
-            && !CodexInternalSessionFilter.isInternalReview(transcriptPath: codexMetadata?.transcriptPath)
+            && !CodexInternalSessionFilter.shouldSkipSession(transcriptPath: codexMetadata?.transcriptPath)
     }
 }
 
@@ -378,6 +418,7 @@ public final class CodexRolloutDiscovery: @unchecked Sendable {
         var timestamp: Date?
         var isInternalReview: Bool
         var originator: String?
+        var subagent: CodexSubagent?
 
         var isCodexDesktop: Bool {
             guard let originator else { return false }
@@ -417,6 +458,19 @@ public final class CodexRolloutDiscovery: @unchecked Sendable {
         stateLock.withLock { _lastScanDiagnostics }
     }
 
+    // A tail can start in a copied parent turn. Resume discovery's child snapshot
+    // even if a hook used another spelling of the same path (e.g. /var and /private/var).
+    fileprivate func subagentBaseline(for target: CodexRolloutWatchTarget) -> (Int, CodexRolloutSnapshot)? {
+        let match = stateLock.withLock {
+            parseStates.first { $0.value.sessionMeta?.sessionID == target.sessionID && $0.value.sessionMeta?.subagent != nil }
+        }
+        guard let (path, state) = match,
+              path == target.transcriptPath ||
+              URL(fileURLWithPath: path).resolvingSymlinksInPath() == URL(fileURLWithPath: target.transcriptPath).resolvingSymlinksInPath()
+        else { return nil }
+        return (state.consumedOffset, state.snapshot)
+    }
+
     public init(
         rootURL: URL = CodexRolloutDiscovery.defaultRootURL,
         fileManager: FileManager = .default,
@@ -427,6 +481,88 @@ public final class CodexRolloutDiscovery: @unchecked Sendable {
         self.fileManager = fileManager
         self.maxAge = maxAge
         self.maxFiles = maxFiles
+    }
+
+    // Older unread rows are navigation targets, not live sessions. Resolve only
+    // their desktop rollouts, without extending the live scan or event stream.
+    package struct UnreadSource: Sendable {
+        fileprivate let sessionID: String
+        fileprivate var files: [URL] = []
+        package fileprivate(set) var title: String?
+
+        package func replies(for turnIDs: Set<String>, expanded: Bool) -> [String: String] {
+            var result: [String: String] = [:]
+            for url in files.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
+                guard !Task.isCancelled, result.count < turnIDs.count else { break }
+                guard let file = try? FileHandle(forReadingFrom: url) else { continue }
+                defer { try? file.close() }
+                try? readReplies(file, turnIDs: turnIDs, expanded: expanded, into: &result)
+            }
+            return result
+        }
+
+        private func readReplies(_ file: FileHandle, turnIDs: Set<String>, expanded: Bool,
+                                 into result: inout [String: String]) throws {
+            let size = 256 * 1024
+            // The file may have been rotated or replaced since startup.
+            guard let head = try file.read(upToCount: size), let newline = head.firstIndex(of: 10),
+                  let header = CodexRolloutDiscovery.parseSessionMeta(fromLine: head[..<newline]),
+                  header.sessionID == sessionID, header.isCodexDesktop,
+                  !header.isInternalReview, header.subagent == nil else { return }
+            let marker = Data(#""last_agent_message""#.utf8)
+            let end = try file.seekToEnd()
+            let start = !expanded && end > size ? end - UInt64(size) : 0
+            try file.seek(toOffset: start)
+            var pending = Data()
+            var skipFirst = start > 0
+            while !Task.isCancelled, result.count < turnIDs.count, let data = try file.read(upToCount: size), !data.isEmpty {
+                consumeRolloutLines(data, pending: &pending) { line in
+                    if skipFirst { skipFirst = false; return }
+                    guard line.range(of: marker) != nil,
+                          let object = codexRolloutJSONObject(for: line), object["type"] as? String == "event_msg",
+                          let payload = object["payload"] as? [String: Any],
+                          let type = payload["type"] as? String, type == "task_complete" || type == "turn_complete",
+                          let turn = payload["turn_id"] as? String, turnIDs.contains(turn), result[turn] == nil,
+                          let message = payload["last_agent_message"] as? String, !message.isEmpty else { return }
+                    result[turn] = String(message.prefix(256))
+                }
+                // Discard oversized partial lines such as embedded screenshots.
+                if pending.count > size { pending.removeAll(); skipFirst = true }
+            }
+        }
+    }
+
+    package func unreadSources(for sessionIDs: Set<String>) -> [String: UnreadSource] {
+        guard !sessionIDs.isEmpty, let files = fileManager.enumerator(at: rootURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) else { return [:] }
+        var sources: [String: UnreadSource] = [:]
+        for case let url as URL in files {
+            guard url.pathExtension == "jsonl", url.lastPathComponent.hasPrefix("rollout-") else { continue }
+            // Rotated files append "_<segment UUID>" to the original rollout name.
+            let stem = url.deletingPathExtension().lastPathComponent.prefix(while: { $0 != "_" })
+            let id = String(stem.suffix(36))
+            guard sessionIDs.contains(id), UUID(uuidString: id) != nil,
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true, values.isSymbolicLink == false,
+                  let file = try? FileHandle(forReadingFrom: url) else { continue }
+            defer { try? file.close() }
+            guard let data = try? file.read(upToCount: 256 * 1024), let newline = data.firstIndex(of: 10),
+                  let header = Self.parseSessionMeta(fromLine: data[..<newline]), header.sessionID == id,
+                  header.isCodexDesktop, !header.isInternalReview, header.subagent == nil else { continue }
+            var snapshot = CodexRolloutSnapshot()
+            var pending = Data()
+            consumeRolloutLines(data, pending: &pending) { line in
+                if snapshot.initialUserPrompt == nil { CodexRolloutReducer.apply(bytes: line, to: &snapshot) }
+            }
+            guard !snapshot.awaitingSideTurn else { continue }
+            var source = sources[id] ?? UnreadSource(sessionID: id)
+            if source.title == nil || !url.lastPathComponent.contains("_") {
+                source.title = snapshot.initialUserPrompt ?? source.title
+            }
+            source.files.append(url)
+            sources[id] = source
+        }
+        return sources
     }
 
     public func discoverRecentSessions(now: Date = .now, paceStartup: Bool = false) -> [CodexTrackedSessionRecord] {
@@ -600,7 +736,7 @@ public final class CodexRolloutDiscovery: @unchecked Sendable {
             consumeRolloutLines(chunk, pending: &buffer) { line in
                 CodexRolloutReducer.apply(bytes: line, to: &snapshot)
                 if sessionMeta == nil {
-                    sessionMeta = parseSessionMeta(fromLine: line)
+                    sessionMeta = Self.parseSessionMeta(fromLine: line)
                 }
             }
         }
@@ -617,7 +753,7 @@ public final class CodexRolloutDiscovery: @unchecked Sendable {
         if !buffer.isEmpty {
             CodexRolloutReducer.apply(bytes: buffer, to: &recordSnapshot)
             if recordMeta == nil {
-                recordMeta = parseSessionMeta(fromLine: buffer)
+                recordMeta = Self.parseSessionMeta(fromLine: buffer)
             }
         }
 
@@ -648,18 +784,13 @@ public final class CodexRolloutDiscovery: @unchecked Sendable {
         snapshot: CodexRolloutSnapshot,
         sessionMeta: SessionMeta?
     ) -> CodexTrackedSessionRecord? {
-        guard let sessionMeta, !sessionMeta.isInternalReview else { return nil }
+        guard let sessionMeta, !sessionMeta.isInternalReview, !snapshot.awaitingSideTurn else { return nil }
 
         let summary = snapshot.summary ?? sessionMeta.defaultSummary
         let updatedAt = snapshot.updatedAt ?? sessionMeta.timestamp ?? modifiedAt
-        let metadata = CodexSessionMetadata(
-            transcriptPath: fileURL.path,
-            initialUserPrompt: snapshot.initialUserPrompt,
-            lastUserPrompt: snapshot.lastUserPrompt,
-            lastAssistantMessage: snapshot.lastAssistantMessage,
-            currentTool: snapshot.currentTool,
-            currentCommandPreview: snapshot.currentCommandPreview
-        )
+        var metadata = snapshot.metadata
+        metadata.transcriptPath = fileURL.path
+        metadata.subagent = sessionMeta.subagent
         let jumpTarget = sessionMeta.isCodexDesktop
             ? JumpTarget(
                 terminalApp: "Codex.app",
@@ -685,7 +816,7 @@ public final class CodexRolloutDiscovery: @unchecked Sendable {
 
     private static let streamingChunkSize = 64 * 1_024
 
-    private func parseSessionMeta(fromLine line: Data) -> SessionMeta? {
+    private static func parseSessionMeta(fromLine line: Data) -> SessionMeta? {
         guard let object = codexRolloutJSONObject(for: line),
               object["type"] as? String == "session_meta" else {
             return nil
@@ -706,7 +837,8 @@ public final class CodexRolloutDiscovery: @unchecked Sendable {
                 (payload["timestamp"] as? String) ?? (object["timestamp"] as? String)
             ),
             isInternalReview: CodexInternalSessionFilter.isInternalReview(metadata: payload),
-            originator: payload["originator"] as? String
+            originator: payload["originator"] as? String,
+            subagent: CodexSubagent(sessionID: sessionID, metadata: payload)
         )
     }
 }
@@ -722,6 +854,14 @@ public struct CodexRolloutWatchTarget: Equatable, Sendable {
 }
 
 public struct CodexRolloutSnapshot: Equatable, Sendable {
+    fileprivate var inheritedLinesRemaining = 0
+    fileprivate var awaitingSideTurn = false
+    fileprivate var delegationID: String?
+    fileprivate struct FinalAnswer: Equatable, Sendable {
+        let turnID: String
+        let text: String
+    }
+    fileprivate var pendingAnswer: FinalAnswer?
     var resultTurnID: String?
     var finalExcerpt: String?
     public var summary: String?
@@ -732,6 +872,7 @@ public struct CodexRolloutSnapshot: Equatable, Sendable {
     public var lastAssistantMessage: String?
     public var currentTool: String?
     public var currentCommandPreview: String?
+    public var modelSettings: CodexModelSettings?
     public var isCompleted: Bool
     public var isInterrupted: Bool
 
@@ -745,7 +886,8 @@ public struct CodexRolloutSnapshot: Equatable, Sendable {
         currentTool: String? = nil,
         currentCommandPreview: String? = nil,
         isCompleted: Bool = false,
-        isInterrupted: Bool = false
+        isInterrupted: Bool = false,
+        modelSettings: CodexModelSettings? = nil
     ) {
         self.summary = summary
         self.phase = phase
@@ -755,22 +897,36 @@ public struct CodexRolloutSnapshot: Equatable, Sendable {
         self.lastAssistantMessage = lastAssistantMessage
         self.currentTool = currentTool
         self.currentCommandPreview = currentCommandPreview
+        self.modelSettings = modelSettings
         self.isCompleted = isCompleted
         self.isInterrupted = isInterrupted
     }
 
     public var metadata: CodexSessionMetadata {
-        CodexSessionMetadata(
+        var result = CodexSessionMetadata(
             initialUserPrompt: initialUserPrompt,
             lastUserPrompt: lastUserPrompt,
             lastAssistantMessage: lastAssistantMessage,
             currentTool: currentTool,
-            currentCommandPreview: currentCommandPreview
+            currentCommandPreview: currentCommandPreview,
+            modelSettings: modelSettings
         )
+        result.finalExcerpt = isCompleted && !isInterrupted ? finalExcerpt : nil
+        return result
     }
 }
 
 public enum CodexRolloutReducer {
+    static func hasSideTurn(in records: Data) -> Bool {
+        var snapshot = CodexRolloutSnapshot()
+        snapshot.awaitingSideTurn = true
+        for line in records.split(separator: 10) {
+            apply(bytes: line, to: &snapshot)
+            if !snapshot.awaitingSideTurn { return true }
+        }
+        return false
+    }
+
     public static func snapshot(for lines: [String]) -> CodexRolloutSnapshot {
         var snapshot = CodexRolloutSnapshot()
         lines.forEach { apply(line: $0, to: &snapshot) }
@@ -782,6 +938,10 @@ public enum CodexRolloutReducer {
     }
 
     fileprivate static func apply(bytes: Data, to snapshot: inout CodexRolloutSnapshot) {
+        if snapshot.inheritedLinesRemaining > 0 {
+            snapshot.inheritedLinesRemaining -= 1
+            return
+        }
         guard let object = codexRolloutJSONObject(for: bytes) else {
             return
         }
@@ -790,6 +950,25 @@ public enum CodexRolloutReducer {
         let payload = object["payload"] as? [String: Any] ?? [:]
 
         switch object["type"] as? String {
+        case "session_meta":
+            if payload["attached_thread"] as? Bool == true {
+                snapshot.awaitingSideTurn = true
+            }
+            // Codex counts the inherited JSONL records after the child's own header.
+            if let count = payload["subagent_history_start_ordinal"] as? Int, count > 0,
+               let id = payload["id"] as? String, CodexSubagent(sessionID: id, metadata: payload) != nil {
+                snapshot.inheritedLinesRemaining = count
+            }
+        case "turn_context":
+            if let name = (payload["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !name.isEmpty {
+                let effort = (payload["effort"] as? String ?? payload["reasoning_effort"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let known = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+                snapshot.modelSettings = CodexModelSettings(
+                    name: String(name.prefix(100)), effort: effort.flatMap { known.contains($0) ? $0 : nil }
+                )
+            }
         case "event_msg":
             applyEventMessage(payload, timestamp: timestamp, to: &snapshot)
         case "response_item":
@@ -805,26 +984,13 @@ public enum CodexRolloutReducer {
         sessionID: String,
         transcriptPath: String
     ) -> [AgentEvent] {
+        guard !newSnapshot.awaitingSideTurn else { return [] }
         var events: [AgentEvent] = []
         let timestamp = newSnapshot.updatedAt ?? .now
-        let oldMetadata = oldSnapshot.map {
-            CodexSessionMetadata(
-                transcriptPath: transcriptPath,
-                initialUserPrompt: $0.initialUserPrompt,
-                lastUserPrompt: $0.lastUserPrompt,
-                lastAssistantMessage: $0.lastAssistantMessage,
-                currentTool: $0.currentTool,
-                currentCommandPreview: $0.currentCommandPreview
-            )
-        }
-        let newMetadata = CodexSessionMetadata(
-            transcriptPath: transcriptPath,
-            initialUserPrompt: newSnapshot.initialUserPrompt,
-            lastUserPrompt: newSnapshot.lastUserPrompt,
-            lastAssistantMessage: newSnapshot.lastAssistantMessage,
-            currentTool: newSnapshot.currentTool,
-            currentCommandPreview: newSnapshot.currentCommandPreview
-        )
+        var oldMetadata = oldSnapshot?.metadata
+        oldMetadata?.transcriptPath = transcriptPath
+        var newMetadata = newSnapshot.metadata
+        newMetadata.transcriptPath = transcriptPath
 
         if oldMetadata != newMetadata {
             events.append(
@@ -845,7 +1011,8 @@ public enum CodexRolloutReducer {
         let newSummary = newSnapshot.summary ?? oldSummary ?? "Codex updated the current turn."
 
         if newSnapshot.isCompleted {
-            if !oldCompleted || oldSnapshot?.resultTurnID != newSnapshot.resultTurnID || oldSummary != newSummary || oldInterrupted != newSnapshot.isInterrupted {
+            if !oldCompleted || oldSnapshot?.resultTurnID != newSnapshot.resultTurnID || oldSummary != newSummary
+                || oldInterrupted != newSnapshot.isInterrupted || oldSnapshot?.finalExcerpt != newSnapshot.finalExcerpt {
                 var result = SessionCompleted(sessionID: sessionID, summary: newSummary,
                     timestamp: timestamp, isInterrupt: newSnapshot.isInterrupted)
                 result.failed = newSummary == "Rate limit reached." && newSnapshot.finalExcerpt == nil
@@ -878,12 +1045,23 @@ public enum CodexRolloutReducer {
     ) {
         switch payload["type"] as? String {
         case "task_started", "turn_started":
+            snapshot.awaitingSideTurn = false
+            snapshot.pendingAnswer = nil
             snapshot.resultTurnID = nil
             snapshot.finalExcerpt = nil
+            snapshot.modelSettings = nil
             snapshot.phase = .running
             snapshot.isCompleted = false
             snapshot.isInterrupted = false
             snapshot.summary = snapshot.summary ?? "Codex started a new turn."
+        case "item_completed":
+            guard let item = payload["item"] as? [String: Any] else { break }
+            if item["type"] as? String == "FunctionCallOutput", item["kind"] as? String == "delegation" {
+                applyDelegation(item, timestamp: timestamp, to: &snapshot)
+            } else if item["type"] as? String == "AgentMessage", item["phase"] as? String == "final_answer",
+                      let text = responseMessageText(from: item, textType: "Text", skipsInjectedBlocks: false) {
+                captureFinalAnswer(text, turnID: payload["turn_id"] as? String, to: &snapshot)
+            }
         case "user_message":
             guard let message = userPromptText(from: payload["message"] as? String), !message.isEmpty else {
                 break
@@ -896,24 +1074,35 @@ public enum CodexRolloutReducer {
                 break
             }
 
+            if payload["phase"] as? String == "final_answer" {
+                captureFinalAnswer(message, turnID: payload["turn_id"] as? String, to: &snapshot)
+            }
             applyAssistantMessage(message, timestamp: timestamp, to: &snapshot)
             return
         case "task_complete", "turn_complete":
-            snapshot.resultTurnID = payload["turn_id"] as? String
-            snapshot.finalExcerpt = (payload["last_agent_message"] as? String).map { String($0.prefix(256)) }
+            let turnID = payload["turn_id"] as? String
+            let message = (payload["last_agent_message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallback = snapshot.pendingAnswer.flatMap { $0.turnID == turnID ? $0.text : nil }
+            let answer = message?.isEmpty == false ? message : fallback
+            snapshot.pendingAnswer = nil
+            snapshot.resultTurnID = turnID
+            snapshot.finalExcerpt = answer.map { String($0.prefix(256)) }
             snapshot.currentTool = nil
             snapshot.currentCommandPreview = nil
             snapshot.phase = .completed
             snapshot.isCompleted = true
             snapshot.isInterrupted = false
 
-            if let message = payload["last_agent_message"] as? String, !message.isEmpty {
-                snapshot.lastAssistantMessage = message
-                snapshot.summary = message
+            if let answer {
+                snapshot.lastAssistantMessage = answer
+                snapshot.summary = answer
             } else {
                 snapshot.summary = snapshot.summary ?? "Codex completed the turn."
             }
         case "turn_aborted":
+            snapshot.pendingAnswer = nil
+            snapshot.finalExcerpt = nil
+            snapshot.resultTurnID = nil
             snapshot.currentTool = nil
             snapshot.currentCommandPreview = nil
             snapshot.phase = .completed
@@ -1056,6 +1245,7 @@ public enum CodexRolloutReducer {
     }
 
     private static func markRateLimitReached(on snapshot: inout CodexRolloutSnapshot) {
+        snapshot.pendingAnswer = nil
         snapshot.currentTool = nil
         snapshot.currentCommandPreview = nil
         snapshot.phase = .completed
@@ -1092,6 +1282,14 @@ public enum CodexRolloutReducer {
 
             switch role {
             case "user":
+                // Codex writes the inherited-history boundary as an automatic user
+                // message, sometimes immediately after a parent turn_aborted.
+                if let meta = payload["internal_chat_message_metadata_passthrough"] as? [String: Any],
+                   (meta["turn_id"] as? String)?.hasPrefix("auto-compact-") == true,
+                   let content = payload["content"] as? [[String: Any]], content.count == 1,
+                   (content.first?["text"] as? String)?.hasPrefix("Side conversation boundary.") == true {
+                    return
+                }
                 guard let message = responseMessageText(from: payload, textType: "input_text", skipsInjectedBlocks: true) else {
                     return
                 }
@@ -1102,6 +1300,10 @@ public enum CodexRolloutReducer {
                     return
                 }
 
+                if payload["phase"] as? String == "final_answer" {
+                    let meta = payload["internal_chat_message_metadata_passthrough"] as? [String: Any]
+                    captureFinalAnswer(message, turnID: meta?["turn_id"] as? String, to: &snapshot)
+                }
                 applyAssistantMessage(message, timestamp: timestamp, to: &snapshot)
             default:
                 return
@@ -1146,6 +1348,10 @@ public enum CodexRolloutReducer {
             )
         case "compaction", "compaction_summary", "context_compaction":
             applyToolActivity("context_compaction", preview: nil, to: &snapshot)
+        case "function_call_output" where isCodexDelegation(payload["namespace"] as? String, payload["name"] as? String)
+            && payload["call_id"] == nil:
+            applyDelegation(payload, timestamp: timestamp, to: &snapshot)
+            return
         case "function_call_output", "custom_tool_call_output", "tool_search_output":
             applyThinking(to: &snapshot)
         default:
@@ -1216,11 +1422,46 @@ public enum CodexRolloutReducer {
         snapshot.summary = summary ?? "Answer needed."
     }
 
+    // A received cross-chat prompt appears as a tool result and as a mirrored
+    // item_completed. Never extract prompts from the sender's tool response.
+    private static func applyDelegation(
+        _ item: [String: Any], timestamp: Date?, to snapshot: inout CodexRolloutSnapshot
+    ) {
+        guard !snapshot.isCompleted, isCodexDelegation(item["namespace"] as? String, item["name"] as? String),
+              item["call_id"] == nil,
+              let id = item["id"] as? String, !id.isEmpty, id != snapshot.delegationID,
+              let output = item["output"] as? String, output.utf8.count <= 256 * 1024,
+              let envelope = output.wholeMatch(of: #/<codex_delegation>\s*<source_thread_id>([a-fA-F0-9-]{36})</source_thread_id>\s*<input>(.+)</input>\s*</codex_delegation>/#.dotMatchesNewlines()),
+              UUID(uuidString: String(envelope.1)) != nil,
+              !envelope.2.contains("</input>"), !envelope.2.contains("<codex_delegation>") else { return }
+        let input = envelope.2.replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&amp;", with: "&")
+        guard let prompt = userPromptText(from: input) else { return }
+        snapshot.delegationID = id
+        applyUserMessage(prompt, timestamp: timestamp, to: &snapshot)
+    }
+
+    private static func captureFinalAnswer(
+        _ message: String, turnID: String?, to snapshot: inout CodexRolloutSnapshot
+    ) {
+        guard let turnID, !turnID.isEmpty, !snapshot.isInterrupted else { return }
+        if !snapshot.isCompleted {
+            snapshot.pendingAnswer = .init(turnID: turnID, text: message)
+        } else if snapshot.resultTurnID == turnID, snapshot.finalExcerpt == nil {
+            snapshot.finalExcerpt = message
+        }
+    }
+
     private static func applyUserMessage(
         _ message: String,
         timestamp: Date?,
         to snapshot: inout CodexRolloutSnapshot
     ) {
+        snapshot.awaitingSideTurn = false
+        snapshot.pendingAnswer = nil
         snapshot.resultTurnID = nil
         snapshot.finalExcerpt = nil
         snapshot.initialUserPrompt = snapshot.initialUserPrompt ?? message
@@ -1629,6 +1870,7 @@ public final class CodexRolloutWatcher: @unchecked Sendable {
     private let pollInterval: TimeInterval
     private let initialReadLimit: UInt64
     private let initialPromptBootstrapLimit: UInt64
+    private let discovery: CodexRolloutDiscovery?
     private let queue = DispatchQueue(label: "app.openisland.codex.rollout-watcher")
     private var timer: DispatchSourceTimer?
     private var observations: [String: Observation] = [:]
@@ -1636,11 +1878,13 @@ public final class CodexRolloutWatcher: @unchecked Sendable {
     public init(
         pollInterval: TimeInterval = 3.0,
         initialReadLimit: UInt64 = 128 * 1_024,
-        initialPromptBootstrapLimit: UInt64 = 4 * 1_024 * 1_024
+        initialPromptBootstrapLimit: UInt64 = 4 * 1_024 * 1_024,
+        discovery: CodexRolloutDiscovery? = nil
     ) {
         self.pollInterval = pollInterval
         self.initialReadLimit = initialReadLimit
         self.initialPromptBootstrapLimit = initialPromptBootstrapLimit
+        self.discovery = discovery
     }
 
     deinit {
@@ -1764,6 +2008,9 @@ public final class CodexRolloutWatcher: @unchecked Sendable {
     }
 
     private func makeObservation(for target: CodexRolloutWatchTarget) -> Observation {
+        if let (offset, snapshot) = discovery?.subagentBaseline(for: target) {
+            return Observation(target: target, offset: UInt64(offset), snapshot: snapshot)
+        }
         let fileURL = URL(fileURLWithPath: target.transcriptPath)
         guard FileManager.default.fileExists(atPath: fileURL.path),
               let fileHandle = try? FileHandle(forReadingFrom: fileURL) else {
@@ -1806,14 +2053,15 @@ public final class CodexRolloutWatcher: @unchecked Sendable {
             fileHandle: fileHandle,
             readLimit: readLimit
         )
-        let lastPrompt = bootstrapLastPrompt(
+        let tail = bootstrapTail(
             fileHandle: fileHandle,
             fileSize: fileSize,
             readLimit: readLimit
         )
         return CodexRolloutSnapshot(
             initialUserPrompt: initialPrompt,
-            lastUserPrompt: lastPrompt ?? initialPrompt
+            lastUserPrompt: tail?.lastUserPrompt ?? initialPrompt,
+            modelSettings: tail?.modelSettings
         )
     }
 
@@ -1845,11 +2093,11 @@ public final class CodexRolloutWatcher: @unchecked Sendable {
         }
     }
 
-    private func bootstrapLastPrompt(
+    private func bootstrapTail(
         fileHandle: FileHandle,
         fileSize: UInt64,
         readLimit: UInt64
-    ) -> String? {
+    ) -> CodexRolloutSnapshot? {
         do {
             let startOffset = fileSize > readLimit ? fileSize - readLimit : 0
             try fileHandle.seek(toOffset: startOffset)
@@ -1867,7 +2115,7 @@ public final class CodexRolloutWatcher: @unchecked Sendable {
             consumeRolloutLines(buffer, pending: &partial) { line in
                 CodexRolloutReducer.apply(bytes: line, to: &tailSnapshot)
             }
-            return tailSnapshot.lastUserPrompt
+            return tailSnapshot
         } catch {
             return nil
         }
@@ -1909,10 +2157,18 @@ private func consumeRolloutLines(_ chunk: Data, pending: inout Data, consume: (D
     }
 }
 
+private func isCodexDelegation(_ namespace: String?, _ name: String?) -> Bool {
+    namespace == "codex_app" && (name == "send_message_to_thread" || name == "create_thread")
+}
+
 // Tool output and reasoning bodies can contain multi-megabyte images.
-// Their reducer branches use only the event type and timestamp.
+// Only the bounded, named cross-chat result needs a body in this fast path.
 private struct RolloutHeader: Decodable {
-    struct Payload: Decodable { let type: String }
+    struct Payload: Decodable {
+        let type: String
+        let name: String?
+        let namespace: String?
+    }
     let type: String
     let timestamp: String?
     let payload: Payload
@@ -1922,7 +2178,9 @@ private func codexRolloutJSONObject(for data: Data) -> [String: Any]? {
     if data.count >= 65536,
        let header = try? JSONDecoder().decode(RolloutHeader.self, from: data),
        header.type == "response_item",
-       ["reasoning", "function_call_output", "custom_tool_call_output", "tool_search_output"].contains(header.payload.type) {
+       ["reasoning", "function_call_output", "custom_tool_call_output", "tool_search_output"].contains(header.payload.type),
+       !(data.count <= 256 * 1024 && header.payload.type == "function_call_output"
+         && isCodexDelegation(header.payload.namespace, header.payload.name)) {
         var result: [String: Any] = ["type": header.type, "payload": ["type": header.payload.type]]
         result["timestamp"] = header.timestamp
         return result

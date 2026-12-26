@@ -295,7 +295,7 @@ public struct AntigravityHookPayload: Codable, Equatable, Sendable {
         let normalizedConversationID = UUID(uuidString: rawConversationID)?.uuidString.lowercased()
             ?? rawConversationID
 
-        let transcriptURL = localURL(input.transcriptPath, homeDirectory: homeDirectory)
+        var transcriptURL = localURL(input.transcriptPath, homeDirectory: homeDirectory)
         let artifactURL = localURL(input.artifactDirectoryPath, homeDirectory: homeDirectory)
         let surface = detectSurface(
             paths: [transcriptURL?.path, artifactURL?.path].compactMap { $0 },
@@ -314,10 +314,19 @@ public struct AntigravityHookPayload: Codable, Equatable, Sendable {
         if desktopOnly {
             guard surface == .desktop, bundleIdentifier != AntigravityRuntime.ideBundleIdentifier,
                   UUID(uuidString: normalizedConversationID) != nil,
-                  input.rootConversationId?.lowercased() == normalizedConversationID,
-                  transcriptURL?.path == AntigravityRuntime.dataDirectory(home: homeDirectory)
-                    .appendingPathComponent("brain/\(normalizedConversationID)/.system_generated/logs/transcript.jsonl").path
+                  input.rootConversationId?.lowercased() == normalizedConversationID
             else { return nil }
+
+            let expected = AntigravityRuntime.dataDirectory(home: homeDirectory)
+                .appendingPathComponent("brain/\(normalizedConversationID)/.system_generated/logs/transcript.jsonl")
+            if transcriptURL?.path != expected.path {
+                // Some desktop lifecycle events omit the canonical transcript path.
+                // Use only the local file belonging to this verified root conversation.
+                guard expected.resolvingSymlinksInPath().path == expected.path,
+                      (try? expected.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                else { return nil }
+                transcriptURL = expected
+            }
             prompt = nil
         } else {
             prompt = unwrapUserRequest(try JSONDecoder().decode(Prompt.self, from: data).lastUserInput, limit: 600)

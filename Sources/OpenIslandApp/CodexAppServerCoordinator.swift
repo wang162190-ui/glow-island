@@ -100,7 +100,7 @@ final class CodexAppServerCoordinator {
                 // rebuilds the AgentSession and would wipe richer state
                 // already accumulated from hooks or rediscovery.
                 if isSessionTracked?(thread.id) == true { continue }
-                emitSessionStarted(from: thread)
+                guard emitSessionStarted(from: thread) else { continue }
                 created += 1
             }
             if created > 0 {
@@ -238,7 +238,11 @@ final class CodexAppServerCoordinator {
 
     // MARK: - Helpers
 
-    private func emitSessionStarted(from thread: CodexThread) {
+    @discardableResult
+    private func emitSessionStarted(from thread: CodexThread) -> Bool {
+        if thread.preview.isEmpty || thread.preview.hasPrefix("Side conversation boundary.") {
+            guard !CodexInternalSessionFilter.shouldSkipSession(transcriptPath: thread.path) else { return false }
+        }
         let workspaceName = URL(fileURLWithPath: thread.cwd).lastPathComponent
         let title = thread.name ?? workspaceName
         let summary = thread.preview.isEmpty ? "Codex session." : String(thread.preview.prefix(120))
@@ -272,5 +276,6 @@ final class CodexAppServerCoordinator {
                 )
             )
         ))
+        return true
     }
 }

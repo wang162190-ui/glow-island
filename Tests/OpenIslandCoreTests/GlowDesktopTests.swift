@@ -44,6 +44,10 @@ struct GlowDesktopTests {
         {"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"\(stamp)","step_index":3,"content":"FINAL_TOKEN"}
         """
         try line.write(to: file, atomically: true, encoding: .utf8)
+        let missingPath = try make("PreInvocation", root: id, path: "")
+        #expect(missingPath?.transcriptPath == file.path)
+        let unrelatedPath = try make("PreInvocation", root: id, path: "/tmp/unknown")
+        #expect(unrelatedPath?.transcriptPath == file.path)
         let done = try send("Stop", idle: true)
         #expect(done?.phase == .completed)
         #expect(done?.antigravityMetadata?.lastAssistantMessage == "FINAL_TOKEN")

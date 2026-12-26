@@ -3,6 +3,17 @@ import Testing
 @testable import OpenIslandApp
 
 struct GlowInboxTests {
+    @Test func lateExcerptOnlyFillsTheMatchingUnreadTurn() {
+        var inbox = GlowInbox(legacy: [:])
+        _ = inbox.add("chat", id: "first", time: 1, message: nil)
+        _ = inbox.add("chat", id: "second", time: 2, message: "newer")
+        inbox.fill("chat", id: "first", message: "older")
+        #expect(inbox.rows["chat"]?.compactMap(\.excerpt) == ["newer", "older"])
+        inbox.clear("chat", ids: ["first"])
+        inbox.fill("chat", id: "first", message: "duplicate")
+        #expect(inbox.rows["chat"]?.map(\.id) == ["second"])
+    }
+
     @Test func lateAcknowledgementDoesNotConsumeNewResults() {
         var inbox = GlowInbox(legacy: [:])
         for n in 1...3 {

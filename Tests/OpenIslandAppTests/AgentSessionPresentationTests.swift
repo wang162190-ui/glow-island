@@ -339,6 +339,7 @@ struct AgentSessionPresentationTests {
         )
 
         #expect(session.spotlightHeadlineText == "worktree · Commit the README change.")
+        #expect(session.glowCompletionPrompt == "Also confirm the worktree status.")
         #expect(session.spotlightPromptLineText == "You: Also confirm the worktree status.")
         #expect(session.notificationHeaderPromptLineText == nil)
     }
